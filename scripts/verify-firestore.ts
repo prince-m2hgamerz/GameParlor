@@ -12,6 +12,7 @@ import {
   getDocs,
   limit,
   query,
+  where,
 } from "firebase/firestore";
 
 // Minimal .env.local loader
@@ -113,11 +114,21 @@ async function run() {
   if (!sessionWriteBlocked) throw new Error("SECURITY FAILURE: client game_sessions write succeeded!");
   console.log("   OK client game_sessions write properly denied");
 
-  console.log("6) Verifying public read queries (leaderboards, tournaments, games)...");
+  console.log("6) Verifying public read queries (leaderboards, public tournaments, results)...");
   await getDocs(query(collection(db, "game_ratings", "chess", "entries"), limit(5)));
-  await getDocs(query(collection(db, "tournaments"), limit(5)));
+  await getDocs(query(collection(db, "tournaments"), where("visibility", "==", "public"), limit(5)));
   await getDocs(query(collection(db, "game_results"), limit(5)));
-  console.log("   OK public collection queries verified");
+
+  let unfilteredTournamentsBlocked = false;
+  try {
+    await getDocs(query(collection(db, "tournaments"), limit(5)));
+  } catch {
+    unfilteredTournamentsBlocked = true;
+  }
+  if (!unfilteredTournamentsBlocked) {
+    throw new Error("SECURITY FAILURE: unfiltered tournaments list succeeded without visibility filter!");
+  }
+  console.log("   OK public collection queries & private tournament protection verified");
 
   console.log("7) Cleaning up temporary smoke user doc...");
   await deleteDoc(userRef);
