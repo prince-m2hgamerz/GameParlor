@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "parlor-ws",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-24",
+  "routes": [
+    { "pattern": "ws.m2hwebsolution.in", "custom_domain": true }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "LOBBY_DO", "class_name": "LobbyDO" },
+      { "name": "GAME_ROOM_DO", "class_name": "GameRoomDO" },
+      { "name": "TOURNAMENT_FEED_DO", "class_name": "TournamentFeedDO" }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["LobbyDO", "GameRoomDO", "TournamentFeedDO"]
+    }
+  ],
+  "vars": {
+    "FIREBASE_PROJECT_ID": "parlor-boardgames-2026",
+    "APP_URL": "https://play.m2hwebsolution.in",
+    "CORS_ORIGIN": "https://play.m2hwebsolution.in,http://localhost:3000"
+  }
+}

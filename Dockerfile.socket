@@ -1,0 +1,22 @@
+# Standalone Authoritative Socket.IO Multiplayer Server
+# Deploy to Railway, Render, Fly.io, or any persistent Node host (e.g. ws.m2hwebsolution.in)
+FROM node:22-alpine
+
+WORKDIR /app
+
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && npm install --no-save tsx
+
+COPY tsconfig.json ./
+COPY server ./server
+COPY src/games ./src/games
+COPY src/lib ./src/lib
+
+ENV NODE_ENV=production
+ENV SOCKET_PORT=3001
+EXPOSE 3001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+  CMD wget -qO- http://127.0.0.1:${PORT:-3001}/health || exit 1
+
+CMD ["sh", "-c", "SOCKET_PORT=${PORT:-3001} exec npx tsx server/index.ts"]

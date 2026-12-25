@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: parlor-socket-server
+    runtime: docker
+    dockerfilePath: ./Dockerfile.socket
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CORS_ORIGIN
+        value: https://play.m2hwebsolution.in
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+      - key: FIREBASE_CLIENT_EMAIL
+        sync: false
+      - key: FIREBASE_PRIVATE_KEY
+        sync: false
+      - key: INTERNAL_SOCKET_SECRET
+        sync: false
+      - key: REDIS_URL
+        sync: false

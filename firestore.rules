@@ -1,0 +1,899 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Parlor Board Games (parlor-boardgames-2026)
+// ===============================================================
+//
+// Security notes:
+// - Public read access on catalog, completed results, stats, leaderboards,
+//   tournaments, achievements, and opt-in public profiles is explicitly
+//   configured per platform requirements. NONE of those collections may store
+//   PII (email, phone, IP, auth metadata). Keep all PII strictly in users/{uid}.
+// - Game state, moves, results, stats, ratings, XP/levels, friendships,
+//   friend requests, tournaments, achievements, and notifications are
+//   server-authoritative and written exclusively via Firebase Admin SDK
+//   (which bypasses client Security Rules).
+// - validGameSlugs() mirrors AnyGameSlugSchema in src/lib/validation/schemas.ts.
+//   Update both together when adding a new game.
+//
+// Collection: users
+// Document ID: {uid} (Firebase Auth UID)
+// Access: owner read/create/update/delete only (private PII document)
+// Fields:
+//   - uid: string (required, immutable, must equal {uid})
+//   - email: string | null (optional, valid email <= 254 chars; if non-null,
+//            must match request.auth.token.email)
+//   - role: string (required, immutable; must be 'player' on create;
+//           allowed values: 'player', 'moderator', 'admin')
+//   - displayName: string (optional, 2..32 chars)
+//   - photoURL: string | null (optional, https URL <= 512 chars)
+//   - isAnonymous: bool (optional)
+//   - privacyProfilePublic: bool (optional)
+//   - privacyAllowInvites: bool (optional)
+//   - settings: map (optional, strict keys matching SettingsState in settingsStore.ts)
+//       - soundMuted: bool (optional)
+//       - theme: 'light' | 'dark' (optional)
+//       - highContrast: bool (optional)
+//       - reducedMotion: bool (optional)
+//       - language: string (optional, 2..10 chars)
+//       - showLegalHints: bool (optional)
+//       - notificationsEnabled: bool (optional)
+//       - privacyProfilePublic: bool (optional)
+//       - privacyAllowInvites: bool (optional)
+//   - createdAt: timestamp (required, immutable, recent on create)
+//   - updatedAt: timestamp (required, recent on create and when modified)
+//
+// Collection: user_profiles
+// Document ID: {uid} (Firebase Auth UID)
+// Access: public read if privacyProfilePublic == true, or owner read;
+//         owner create/update only; NO client delete; NO PII allowed.
+// Fields:
+//   - uid: string (required, immutable, must equal {uid})
+//   - username: string (required, matches ^[a-z0-9_]{3,20}$)
+//   - displayName: string (required, 2..32 chars)
+//   - bio: string (optional, 0..240 chars)
+//   - avatarUrl: string | null (optional, https URL <= 512 chars)
+//   - favoriteGames: list<string> (optional, <= 10 items, valid game slugs only)
+//   - privacyProfilePublic: bool (required)
+//   - privacyAllowInvites: bool (required)
+//   - xp: int (optional, server-written; absent or 0 on create, immutable on update)
+//   - level: int (optional, server-written; absent or 1 on create, immutable on update)
+//   - stats: map (optional, server-written; absent or empty on create, immutable on update, <= 50 keys)
+//   - ratings: map (optional, server-written; absent or empty on create, immutable on update, <= 50 keys)
+//   - createdAt: timestamp (required, immutable, recent on create)
+//   - updatedAt: timestamp (required, recent on create and when modified)
+//
+// Collection: games / {gameId}
+// Access: public read, no client writes (server-only catalog)
+//
+// Collection: game_categories / {categoryId}
+// Access: public read, no client writes (server-only catalog)
+//
+// Collection: game_sessions / {sessionId}
+// Access: signed-in participant (request.auth.uid in playerIds) OR signed-in
+//         spectator when allowSpectate == true && isPrivate == false.
+//         NO client writes (server-authoritative via Admin SDK).
+// Expected fields (for rule checks):
+//   - playerIds: list<string>
+//   - isPrivate: bool
+//   - allowSpectate: bool
+//   - phase / status: string ('finished' / 'completed' when ended)
+//
+// Subcollection: game_sessions / {sessionId} / private / {docId}
+// Access: NO client reads or writes (server-only fog-of-war state, e.g. Battleship ships)
+//
+// Collection: game_players / {id}
+// Access: signed-in player matching uid/playerIds, participant in referenced
+//         game_sessions/{sessionId}, or any signed-in user when the referenced
+//         session is public (isPrivate == false) and completed. NO client writes.
+//
+// Subcollection: game_moves / {sessionId} / moves / {seq}
+// Access: signed-in participant in game_sessions/{sessionId}, OR signed-in user
+//         when session is public (isPrivate == false) and either spectatable
+//         (allowSpectate == true) or completed. NO client writes.
+//
+// Collection: game_results / {resultId}
+// Access: public read for finalized/completed non-PII results (server MUST only
+//         write completed matches here so indexed queries on playerIds+endedAt
+//         and gameId+endedAt succeed without extra filters). NO client writes.
+//
+// Subcollection: player_statistics / {uid} / games / {gameId}
+// Access: public read, NO client writes (server-only)
+//
+// Subcollection: game_ratings / {gameId} / entries / {uid}
+// Access: public read for leaderboards, NO client writes (server-only)
+//
+// Collection: friendships / {pairId}
+// Access: signed-in member only (request.auth.uid in uids). NO client writes.
+//
+// Collection: friend_requests / {requestId}
+// Access: signed-in sender (fromUid) or recipient (toUid) only. NO client writes.
+//
+// Collection: game_invitations / {inviteId}
+// Access: signed-in sender (fromUid) or recipient (toUid) read/delete;
+//         sender creates with status == 'pending' (blocked users denied);
+//         recipient updates only status (to 'accepted' or 'declined') and
+//         optional updatedAt when currently 'pending' (and unexpired if accepting).
+// Fields:
+//   - fromUid: string (required, immutable, must equal request.auth.uid on create)
+//   - toUid: string (required, immutable, != fromUid)
+//   - gameId: string (required, immutable, valid game slug)
+//   - sessionId: string (optional, immutable, 1..120 chars)
+//   - roomCode: string (optional, immutable, matches ^[A-Z0-9]{4,8}$)
+//   - message: string (optional, immutable, 0..200 chars)
+//   - status: string (required; 'pending' on create; recipient transitions to 'accepted' or 'declined')
+//   - createdAt: timestamp (required, immutable, recent on create)
+//   - updatedAt: timestamp (required, recent on create and when modified)
+//   - expiresAt: timestamp (optional, immutable, > createdAt and <= request.time + 7d on create)
+//
+// Collection: tournaments / {tournamentId}
+// Access: public read when visibility == 'public', OR signed-in read when
+//         request.auth.uid == resource.data.hostUid OR
+//         request.auth.uid in resource.data.participantUids.
+//         NO client writes (managed server-side via Firebase Admin SDK;
+//         zero admin roles/checks). Keep inviteCode null on public docs;
+//         store secret codes only in tournamentInvitations.
+// Expected fields (for rule checks):
+//   - visibility: 'public' | 'private'
+//   - hostUid: string
+//   - participantUids: list<string>
+//   (other fields: title, description, gameId, format, matchType, status,
+//    approvalMode, scoring, currentRound, totalRounds, revision, timestamps)
+//
+// Collection: tournamentParticipants / {id}
+// Access: public read (non-PII only: uid, displayName, username, teamName,
+//         status, seed, checkedIn, groupId, lossesCount, bestMetric,
+//         bestTiebreaker, submissionEvidenceUrl; NO email/phone/IP).
+//         NO client writes.
+//
+// Collection: tournamentRounds / {id}
+// Access: public read (non-PII schedule metadata), NO client writes.
+//
+// Collection: tournamentMatches / {id}
+// Access: public read (non-PII match state, playerIds/Names, scores,
+//         verificationSource), NO client writes.
+//
+// Collection: tournamentDisputes / {id}
+// Access: signed-in read ONLY if request.auth.uid == resource.data.hostUid
+//         OR request.auth.uid in resource.data.matchPlayerIds (protects
+//         private dispute evidence). NO client writes.
+// Expected fields (for rule checks):
+//   - hostUid: string
+//   - matchPlayerIds: list<string>
+//
+// Collection: tournamentInvitations / {id}
+// Access: signed-in read ONLY if request.auth.uid == resource.data.createdByUid
+//         (invite codes remain secret except via backend lookup).
+//         NO client writes.
+// Expected fields (for rule checks):
+//   - createdByUid: string
+//
+// Collection: tournamentStandings / {id}
+// Access: public read (non-PII leaderboard rows), NO client writes.
+//
+// Collection: tournamentAnnouncements / {id}
+// Access: public read (non-PII host announcements), NO client writes.
+//
+// Collection: tournamentAuditLogs / {id}
+// Access: public read (strictly immutable append-only from trusted backend),
+//         NO client writes.
+//
+// Collection: hostProfiles / {uid}
+// Access: public read (non-PII host reputation counters/ratings),
+//         NO client writes.
+//
+// Collection: hostFeedback / {id}
+// Access: public read (non-PII host ratings/comments), NO client writes.
+//
+// Legacy collections (read-only compatibility):
+//   - tournament_participants / {id}: public read, NO client writes
+//   - tournament_matches / {id}: public read, NO client writes
+//
+// Collection: achievements / {achievementId}
+// Access: public read, NO client writes
+//
+// Subcollection: user_achievements / {uid} / earned / {achievementId}
+// Access: public read, NO client writes
+//
+// Subcollection: notifications / {uid} / items / {notificationId}
+// Access: owner read only; owner may update ONLY the boolean 'read' field;
+//         NO client create or delete.
+//
+// Collection: reports / {reportId}
+// Access: signed-in user may create with reporterUid == request.auth.uid;
+//         NO client read, update, or delete.
+// Fields:
+//   - reporterUid: string (required, must equal request.auth.uid)
+//   - reportedUid: string (optional, valid uid, != reporterUid)
+//   - sessionId: string (optional, 1..120 chars)
+//   - category: string (optional, enum: harassment, cheating, spam, inappropriate_profile, other)
+//   - reason: string (required, 1..500 chars)
+//   - status: string (optional; if present must be 'open')
+//   - createdAt: timestamp (required, recent)
+//
+// Subcollection: blocked_users / {uid} / blocked / {blockedUid}
+// Access: owner read/create/delete only; NO client update.
+// Fields:
+//   - blockedUid: string (required, must equal {blockedUid}, != {uid})
+//   - reason: string (optional, 0..200 chars)
+//   - createdAt: timestamp (required, recent)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function hasOnlyKeys(data, allowedKeys) {
+      return data.keys().hasOnly(allowedKeys);
+    }
+
+    function hasRequiredKeys(data, requiredKeys) {
+      return data.keys().hasAll(requiredKeys);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStringInRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalStringInRange(data, field, minLen, maxLen) {
+      return !(field in data) || isStringInRange(data[field], minLen, maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isValidUid(uid) {
+      return uid is string &&
+             uid.size() >= 1 &&
+             uid.size() <= 128 &&
+             uid.matches("^[a-zA-Z0-9_.:-]+$");
+    }
+
+    function isValidUsername(username) {
+      return username is string && username.matches("^[a-z0-9_]{3,20}$");
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 3 &&
+             email.size() <= 254 &&
+             email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() >= 8 &&
+             url.size() <= 512 &&
+             url.matches("^https://[^\\s]+$");
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.matches("^[A-Z0-9]{4,8}$");
+    }
+
+    function validGameSlugs() {
+      return [
+        'tic-tac-toe',
+        'ludo',
+        'chess',
+        'snakes-ladders',
+        'checkers',
+        'connect-four',
+        'reversi',
+        'backgammon',
+        'battleship',
+        'memory-match',
+        'level-devil',
+        'minesweeper',
+        'sudoku',
+        '2048',
+        'snake',
+        'brick-breaker',
+        'pong-duel',
+        'penalty-shootout',
+        'dots-and-boxes',
+        'gomoku',
+        'blackjack-21',
+        'solitaire',
+        'simon-echo',
+        'whack-a-tile',
+        'word-guess',
+        'quick-math',
+        'mancala',
+        'go-9x9',
+        'mahjong-solitaire',
+        'micro-circuit',
+        'poker-practice',
+        'echo-labyrinth',
+        'dont-trust-ui',
+        'rage-flappy',
+        'troll-quiz',
+        'lying-maze',
+        'rage-snake'
+      ];
+    }
+
+    function isValidGameList(items, maxSize) {
+      return items is list &&
+             items.size() <= maxSize &&
+             items.hasOnly(validGameSlugs());
+    }
+
+    function isRecent(time) {
+      return time is timestamp &&
+             time > request.time - duration.value(5, 'm') &&
+             time <= request.time;
+    }
+
+    function isSessionFinished(data) {
+      return (('phase' in data) && data.phase == 'finished') ||
+             (('status' in data) && (data.status == 'finished' || data.status == 'completed'));
+    }
+
+    function isBlockedBy(ownerUid, candidateUid) {
+      return exists(/databases/$(database)/documents/blocked_users/$(ownerUid)/blocked/$(candidateUid));
+    }
+
+    function canReadSessionAsParticipantOrCompletedPublic(sessionId) {
+      let path = /databases/$(database)/documents/game_sessions/$(sessionId);
+      return isSignedIn() &&
+             exists(path) && (
+               request.auth.uid in get(path).data.playerIds ||
+               (
+                 get(path).data.isPrivate == false &&
+                 isSessionFinished(get(path).data)
+               )
+             );
+    }
+
+    function canReadGameMoves(sessionId) {
+      let path = /databases/$(database)/documents/game_sessions/$(sessionId);
+      return isSignedIn() &&
+             exists(path) && (
+               request.auth.uid in get(path).data.playerIds ||
+               (
+                 get(path).data.isPrivate == false &&
+                 (
+                   get(path).data.allowSpectate == true ||
+                   isSessionFinished(get(path).data)
+                 )
+               )
+             );
+    }
+
+    // ===============================================================
+    // Domain Validators (invoked on both create and update)
+    // ===============================================================
+
+    function isValidUserSettings(settings) {
+      let allowedKeys = [
+        'soundMuted',
+        'theme',
+        'highContrast',
+        'reducedMotion',
+        'language',
+        'showLegalHints',
+        'notificationsEnabled',
+        'privacyProfilePublic',
+        'privacyAllowInvites'
+      ];
+      return settings is map &&
+             hasOnlyKeys(settings, allowedKeys) &&
+             isOptionalBool(settings, 'soundMuted') &&
+             (!('theme' in settings) || settings.theme in ['light', 'dark']) &&
+             isOptionalBool(settings, 'highContrast') &&
+             isOptionalBool(settings, 'reducedMotion') &&
+             isOptionalStringInRange(settings, 'language', 2, 10) &&
+             isOptionalBool(settings, 'showLegalHints') &&
+             isOptionalBool(settings, 'notificationsEnabled') &&
+             isOptionalBool(settings, 'privacyProfilePublic') &&
+             isOptionalBool(settings, 'privacyAllowInvites');
+    }
+
+    function isValidUser(data, uid) {
+      let allowedKeys = [
+        'uid',
+        'email',
+        'role',
+        'displayName',
+        'photoURL',
+        'isAnonymous',
+        'privacyProfilePublic',
+        'privacyAllowInvites',
+        'settings',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredKeys = ['uid', 'role', 'createdAt', 'updatedAt'];
+      return hasOnlyKeys(data, allowedKeys) &&
+             hasRequiredKeys(data, requiredKeys) &&
+             data.uid == uid &&
+             (!('email' in data) ||
+               data.email == null ||
+               (isValidEmail(data.email) &&
+                 'email' in request.auth.token &&
+                 request.auth.token.email is string &&
+                 data.email == request.auth.token.email)) &&
+             data.role in ['player', 'moderator', 'admin'] &&
+             isOptionalStringInRange(data, 'displayName', 2, 32) &&
+             (!('photoURL' in data) || data.photoURL == null || isValidUrl(data.photoURL)) &&
+             isOptionalBool(data, 'isAnonymous') &&
+             isOptionalBool(data, 'privacyProfilePublic') &&
+             isOptionalBool(data, 'privacyAllowInvites') &&
+             (!('settings' in data) || isValidUserSettings(data.settings)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, uid) {
+      let allowedKeys = [
+        'uid',
+        'username',
+        'displayName',
+        'bio',
+        'avatarUrl',
+        'favoriteGames',
+        'privacyProfilePublic',
+        'privacyAllowInvites',
+        'xp',
+        'level',
+        'stats',
+        'ratings',
+        'createdAt',
+        'updatedAt'
+      ];
+      let requiredKeys = [
+        'uid',
+        'username',
+        'displayName',
+        'privacyProfilePublic',
+        'privacyAllowInvites',
+        'createdAt',
+        'updatedAt'
+      ];
+      return hasOnlyKeys(data, allowedKeys) &&
+             hasRequiredKeys(data, requiredKeys) &&
+             data.uid == uid &&
+             isValidUsername(data.username) &&
+             isStringInRange(data.displayName, 2, 32) &&
+             isOptionalStringInRange(data, 'bio', 0, 240) &&
+             (!('avatarUrl' in data) || data.avatarUrl == null || isValidUrl(data.avatarUrl)) &&
+             (!('favoriteGames' in data) || isValidGameList(data.favoriteGames, 10)) &&
+             data.privacyProfilePublic is bool &&
+             data.privacyAllowInvites is bool &&
+             (!('xp' in data) || (data.xp is int && data.xp >= 0)) &&
+             (!('level' in data) || (data.level is int && data.level >= 1)) &&
+             (!('stats' in data) || (data.stats is map && data.stats.size() <= 50)) &&
+             (!('ratings' in data) || (data.ratings is map && data.ratings.size() <= 50)) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function hasNoForgedServerProfileFields(data) {
+      return (!('xp' in data) || (data.xp is int && data.xp == 0)) &&
+             (!('level' in data) || (data.level is int && data.level == 1)) &&
+             (!('stats' in data) || (data.stats is map && data.stats.size() == 0)) &&
+             (!('ratings' in data) || (data.ratings is map && data.ratings.size() == 0));
+    }
+
+    function isValidGameInvitation(data) {
+      let allowedKeys = [
+        'fromUid',
+        'toUid',
+        'gameId',
+        'sessionId',
+        'roomCode',
+        'message',
+        'status',
+        'createdAt',
+        'updatedAt',
+        'expiresAt'
+      ];
+      let requiredKeys = ['fromUid', 'toUid', 'gameId', 'status', 'createdAt', 'updatedAt'];
+      return hasOnlyKeys(data, allowedKeys) &&
+             hasRequiredKeys(data, requiredKeys) &&
+             isValidUid(data.fromUid) &&
+             isValidUid(data.toUid) &&
+             data.fromUid != data.toUid &&
+             data.gameId in validGameSlugs() &&
+             isOptionalStringInRange(data, 'sessionId', 1, 120) &&
+             (!('roomCode' in data) || isValidRoomCode(data.roomCode)) &&
+             isOptionalStringInRange(data, 'message', 0, 200) &&
+             data.status in ['pending', 'accepted', 'declined'] &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp &&
+             (!('expiresAt' in data) ||
+               (data.expiresAt is timestamp && data.expiresAt > data.createdAt));
+    }
+
+    function isValidNotificationUpdate(newData, oldData) {
+      return newData.diff(oldData).affectedKeys().hasOnly(['read']) &&
+             ('read' in newData) &&
+             newData.read is bool;
+    }
+
+    function isValidReport(data) {
+      let allowedKeys = [
+        'reporterUid',
+        'reportedUid',
+        'sessionId',
+        'category',
+        'reason',
+        'status',
+        'createdAt'
+      ];
+      let requiredKeys = ['reporterUid', 'reason', 'createdAt'];
+      let validCategories = [
+        'harassment',
+        'cheating',
+        'spam',
+        'inappropriate_profile',
+        'other'
+      ];
+      return hasOnlyKeys(data, allowedKeys) &&
+             hasRequiredKeys(data, requiredKeys) &&
+             isValidUid(data.reporterUid) &&
+             (!('reportedUid' in data) ||
+               (isValidUid(data.reportedUid) && data.reportedUid != data.reporterUid)) &&
+             isOptionalStringInRange(data, 'sessionId', 1, 120) &&
+             (!('category' in data) || data.category in validCategories) &&
+             isStringInRange(data.reason, 1, 500) &&
+             (!('status' in data) || data.status == 'open') &&
+             data.createdAt is timestamp;
+    }
+
+    function isValidBlockEntry(data, ownerUid, blockedUid) {
+      let allowedKeys = ['blockedUid', 'reason', 'createdAt'];
+      let requiredKeys = ['blockedUid', 'createdAt'];
+      return hasOnlyKeys(data, allowedKeys) &&
+             hasRequiredKeys(data, requiredKeys) &&
+             ownerUid != blockedUid &&
+             isValidUid(blockedUid) &&
+             data.blockedUid == blockedUid &&
+             isOptionalStringInRange(data, 'reason', 0, 200) &&
+             data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // 1. users/{uid} — Private owner-only user account document
+    // ===============================================================
+    match /users/{uid} {
+      allow read: if isOwner(uid);
+      allow create: if isOwner(uid) &&
+                       isValidUser(request.resource.data, uid) &&
+                       request.resource.data.role == 'player' &&
+                       isRecent(request.resource.data.createdAt) &&
+                       isRecent(request.resource.data.updatedAt);
+      allow update: if isOwner(uid) &&
+                       isValidUser(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'role', 'createdAt']) &&
+                       request.resource.data.role == resource.data.role &&
+                       (!('updatedAt' in request.resource.data.diff(resource.data).affectedKeys()) ||
+                         isRecent(request.resource.data.updatedAt));
+      allow delete: if isOwner(uid);
+    }
+
+    // ===============================================================
+    // 2. user_profiles/{uid} — Public if opted in, or owner; no PII
+    // ===============================================================
+    match /user_profiles/{uid} {
+      allow read: if isOwner(uid) || resource.data.privacyProfilePublic == true;
+      allow create: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data, uid) &&
+                       hasNoForgedServerProfileFields(request.resource.data) &&
+                       isRecent(request.resource.data.createdAt) &&
+                       isRecent(request.resource.data.updatedAt);
+      allow update: if isOwner(uid) &&
+                       isValidUserProfile(request.resource.data, uid) &&
+                       areImmutableFieldsUnchanged(['uid', 'xp', 'level', 'stats', 'ratings', 'createdAt']) &&
+                       (!('updatedAt' in request.resource.data.diff(resource.data).affectedKeys()) ||
+                         isRecent(request.resource.data.updatedAt));
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // 3. games & game_categories — Public catalog, server-only writes
+    // ===============================================================
+    match /games/{gameId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /game_categories/{categoryId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 4 & 5. game_sessions & private fog-of-war subcollection
+    // ===============================================================
+    match /game_sessions/{sessionId} {
+      allow read: if isSignedIn() && (
+                     request.auth.uid in resource.data.playerIds ||
+                     (resource.data.allowSpectate == true && resource.data.isPrivate == false)
+                   );
+      allow write: if false;
+
+      // Server-only hidden information (e.g., Battleship ship positions)
+      match /private/{docId} {
+        allow read, write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 6. game_players — Participants or signed-in users for public completed games
+    // ===============================================================
+    match /game_players/{id} {
+      allow read: if isSignedIn() && (
+                     (('uid' in resource.data) && resource.data.uid == request.auth.uid) ||
+                     (('playerIds' in resource.data) && request.auth.uid in resource.data.playerIds) ||
+                     (('sessionId' in resource.data) &&
+                       resource.data.sessionId is string &&
+                       canReadSessionAsParticipantOrCompletedPublic(resource.data.sessionId))
+                   );
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 7. game_moves/{sessionId}/moves/{seq} — Server-only writes
+    // ===============================================================
+    match /game_moves/{sessionId} {
+      allow read, write: if false;
+
+      match /moves/{seq} {
+        allow read: if canReadGameMoves(sessionId);
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 8. game_results — Public read for completed results, server-only writes
+    // ===============================================================
+    match /game_results/{resultId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 9. player_statistics/{uid}/games/{gameId} — Public read, server-only writes
+    // ===============================================================
+    match /player_statistics/{uid} {
+      allow read, write: if false;
+
+      match /games/{gameId} {
+        allow read: if true;
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 10. game_ratings/{gameId}/entries/{uid} — Public leaderboards, server-only writes
+    // ===============================================================
+    match /game_ratings/{gameId} {
+      allow read, write: if false;
+
+      match /entries/{uid} {
+        allow read: if true;
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 11. friendships/{pairId} — Members read only, managed via Admin SDK API
+    // ===============================================================
+    match /friendships/{pairId} {
+      allow read: if isSignedIn() && request.auth.uid in resource.data.uids;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 12. friend_requests/{requestId} — Sender/recipient read only, Admin SDK writes
+    // ===============================================================
+    match /friend_requests/{requestId} {
+      allow read: if isSignedIn() && (
+                     resource.data.fromUid == request.auth.uid ||
+                     resource.data.toUid == request.auth.uid
+                   );
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 13. game_invitations/{inviteId} — Sender creates; recipient responds
+    // ===============================================================
+    match /game_invitations/{inviteId} {
+      allow read: if isSignedIn() && (
+                     resource.data.fromUid == request.auth.uid ||
+                     resource.data.toUid == request.auth.uid
+                   );
+      allow create: if isSignedIn() &&
+                       isValidGameInvitation(request.resource.data) &&
+                       request.resource.data.fromUid == request.auth.uid &&
+                       request.resource.data.status == 'pending' &&
+                       isRecent(request.resource.data.createdAt) &&
+                       isRecent(request.resource.data.updatedAt) &&
+                       (!('expiresAt' in request.resource.data) ||
+                         request.resource.data.expiresAt <= request.time + duration.value(7, 'd')) &&
+                       !isBlockedBy(request.resource.data.toUid, request.auth.uid);
+      allow update: if isSignedIn() &&
+                       isValidGameInvitation(request.resource.data) &&
+                       resource.data.toUid == request.auth.uid &&
+                       resource.data.status == 'pending' &&
+                       request.resource.data.status in ['accepted', 'declined'] &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']) &&
+                       (!('updatedAt' in request.resource.data.diff(resource.data).affectedKeys()) ||
+                         isRecent(request.resource.data.updatedAt)) &&
+                       (!('expiresAt' in resource.data) ||
+                         request.resource.data.status == 'declined' ||
+                         request.time <= resource.data.expiresAt);
+      allow delete: if isSignedIn() && (
+                       resource.data.fromUid == request.auth.uid ||
+                       resource.data.toUid == request.auth.uid
+                     );
+    }
+
+    // ===============================================================
+    // 14 & 15. Player-driven, zero-admin tournament ecosystem
+    // All mutations are server-authoritative via Firebase Admin SDK.
+    // Zero admin roles or privileges exist anywhere in these rules.
+    // ===============================================================
+    match /tournaments/{tournamentId} {
+      allow read: if resource.data.visibility == 'public' ||
+                     (isSignedIn() && (
+                       request.auth.uid == resource.data.hostUid ||
+                       request.auth.uid in resource.data.participantUids
+                     ));
+      allow write: if false;
+    }
+
+    // Non-PII only (uid, displayName, username, seed, status, bestMetric; no email/phone)
+    match /tournamentParticipants/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /tournamentRounds/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /tournamentMatches/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Private dispute evidence: host or match players only
+    match /tournamentDisputes/{id} {
+      allow read: if isSignedIn() && (
+                     request.auth.uid == resource.data.hostUid ||
+                     request.auth.uid in resource.data.matchPlayerIds
+                   );
+      allow write: if false;
+    }
+
+    // Invite codes stay secret except to creator (or backend Admin SDK lookup)
+    match /tournamentInvitations/{id} {
+      allow read: if isSignedIn() &&
+                     request.auth.uid == resource.data.createdByUid;
+      allow write: if false;
+    }
+
+    match /tournamentStandings/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /tournamentAnnouncements/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Strictly immutable append-only audit trail written by trusted backend
+    match /tournamentAuditLogs/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /hostProfiles/{uid} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /hostFeedback/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Legacy snake_case tournament collections (read-only)
+    match /tournament_participants/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /tournament_matches/{id} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // 16 & 17. achievements & user_achievements — Public read, server-only writes
+    // ===============================================================
+    match /achievements/{achievementId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /user_achievements/{uid} {
+      allow read, write: if false;
+
+      match /earned/{achievementId} {
+        allow read: if true;
+        allow write: if false;
+      }
+    }
+
+    // ===============================================================
+    // 18. notifications/{uid}/items/{notificationId} — Owner read + mark read only
+    // ===============================================================
+    match /notifications/{uid} {
+      allow read, write: if false;
+
+      match /items/{notificationId} {
+        allow read: if isOwner(uid);
+        allow update: if isOwner(uid) &&
+                         isValidNotificationUpdate(request.resource.data, resource.data);
+        allow create, delete: if false;
+      }
+    }
+
+    // ===============================================================
+    // 19. reports/{reportId} — Authenticated create only (write-only dropbox)
+    // ===============================================================
+    match /reports/{reportId} {
+      allow read, update, delete: if false;
+      allow create: if isSignedIn() &&
+                       isValidReport(request.resource.data) &&
+                       request.resource.data.reporterUid == request.auth.uid &&
+                       isRecent(request.resource.data.createdAt);
+    }
+
+    // ===============================================================
+    // 20. blocked_users/{uid}/blocked/{blockedUid} — Owner read/create/delete only
+    // ===============================================================
+    match /blocked_users/{uid} {
+      allow read, write: if false;
+
+      match /blocked/{blockedUid} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid) &&
+                         isValidBlockEntry(request.resource.data, uid, blockedUid) &&
+                         isRecent(request.resource.data.createdAt);
+        allow update: if false;
+        allow delete: if isOwner(uid);
+      }
+    }
+
+    // ===============================================================
+    // 21. Default deny catch-all
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

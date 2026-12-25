@@ -1,0 +1,16 @@
+serviceAccountKey*.json
+*firebase-adminsdk*.json
+.env
+.env.*
+!.env.example
+.agents/
+.data/
+.firebase/
+.wrangler/
+tsconfig.tsbuildinfo
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+tests/
+coverage/
+*.log
